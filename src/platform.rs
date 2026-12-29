@@ -1,10 +1,14 @@
 //! Windows calls: taskbar theme, startup entry, DPAPI and the default browser.
 
 use std::ffi::c_void;
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, LocalFree};
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LocalFree, NO_ERROR};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetIpNetTable, MIB_IPNET_TYPE_DYNAMIC, MIB_IPNET_TYPE_STATIC, MIB_IPNETROW_LH, MIB_IPNETTABLE,
+};
 use windows_sys::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
@@ -124,4 +128,41 @@ fn crypt(data: &[u8], encrypt: bool) -> Option<Vec<u8>> {
 pub fn open_url(url: &str) {
     let (verb, target) = (wide("open"), wide(url));
     unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL) };
+}
+
+/// Active IPv4 neighbors in Windows' ARP table on the same /24 as `local`, so discovery can probe
+/// real hosts on the LAN first without flooding a 2.4 GHz router with 250+ ARP broadcasts.
+pub fn lan_neighbors(local: Ipv4Addr) -> Vec<Ipv4Addr> {
+    let mut size: u32 = 0;
+    let first = unsafe { GetIpNetTable(null_mut(), &mut size, 0) };
+    if first != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+        return Vec::new();
+    }
+    let mut buffer = vec![0u8; size as usize];
+    if unsafe { GetIpNetTable(buffer.as_mut_ptr().cast::<MIB_IPNETTABLE>(), &mut size, 0) } != NO_ERROR {
+        return Vec::new();
+    }
+    let table = unsafe { &*(buffer.as_ptr().cast::<MIB_IPNETTABLE>()) };
+    let count = table.dwNumEntries as usize;
+    let max_rows = (buffer.len().saturating_sub(std::mem::offset_of!(MIB_IPNETTABLE, table))) / size_of::<MIB_IPNETROW_LH>();
+    let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows)) };
+    let prefix = &local.octets()[..3];
+    let mut out = Vec::new();
+    for row in rows {
+        let kind = unsafe { row.Anonymous.dwType };
+        if kind != MIB_IPNET_TYPE_DYNAMIC as u32 && kind != MIB_IPNET_TYPE_STATIC as u32 {
+            continue;
+        }
+        let mac_len = (row.dwPhysAddrLen as usize).min(row.bPhysAddr.len());
+        let mac = &row.bPhysAddr[..mac_len];
+        if mac.is_empty() || mac.iter().all(|&b| b == 0) || mac.iter().all(|&b| b == 0xff) {
+            continue;
+        }
+        let octets = row.dwAddr.to_ne_bytes();
+        let ip = Ipv4Addr::from(octets);
+        if &octets[..3] == prefix && octets[3] != 0 && octets[3] != 255 && ip != local && !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
 }

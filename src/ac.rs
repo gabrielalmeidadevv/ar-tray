@@ -579,7 +579,7 @@ impl HybridUnit {
         let Some(identity) = self.identity.as_ref() else {
             return;
         };
-        let mut discovered = localac::discover_links(identity);
+        let mut discovered = localac::discover_all_links(identity);
         self.cooldown_until = Some(Instant::now() + DISCOVERY_COOLDOWN);
         self.units = discovered.iter().map(|(found, _)| found.clone()).collect();
         let chosen_id = self.cloud.chosen().map(|(id, _)| id);

@@ -527,11 +527,14 @@ impl Bridge {
                         AccountJob::Logout => unit.logout(),
                         AccountJob::Login => unreachable!("login has its own arm"),
                     }
+                    let local = unit.local_view();
+                    let stay_local = matches!(job, AccountJob::Logout) && local["enabled"] == true && local["addr"].is_string();
                     self.update(|state| {
                         state.run = Run::Idle;
+                        state.local = local;
                         state.clear_device();
                         state.devices.clear();
-                        if matches!(job, AccountJob::Logout) {
+                        if matches!(job, AccountJob::Logout) && !stay_local {
                             state.account = Account::SignedOut;
                         } else {
                             state.account = Account::Starting;

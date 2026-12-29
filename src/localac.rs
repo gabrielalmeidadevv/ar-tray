@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 
 use crate::ac::Device;
 use crate::local::{Identity, Link, USUAL_PORTS};
+use crate::platform;
 
 /// A unit found on the network, with what identifies it.
 #[derive(Clone)]
@@ -328,43 +329,70 @@ fn collect_replies(socket: &UdpSocket, local: Ipv4Addr, until: Instant, found: &
     }
 }
 
-/// Sweeps the /24 on the usual secure ports and returns the addresses that answered as DTLS servers.
-fn responders(deadline: Instant) -> Vec<SocketAddr> {
+fn probe_ip_list(socket: &UdpSocket, local: Ipv4Addr, ips: &[Ipv4Addr], hello: &[u8], found: &mut Vec<SocketAddr>, buffer: &mut [u8; 256], deadline: Instant) {
+    if ips.is_empty() || Instant::now() >= deadline {
+        return;
+    }
+    // Two quick waves across known alive hosts: zero ARP broadcast storm, catches Wi-Fi sleep.
+    for wave in 0..2 {
+        for &ip in ips {
+            if ip == local {
+                continue;
+            }
+            for port in USUAL_PORTS {
+                let _ = socket.send_to(hello, (ip, port));
+            }
+            drain_replies(socket, local, found, buffer);
+        }
+        let wait_until = if wave == 0 { (Instant::now() + Duration::from_millis(350)).min(deadline) } else { deadline };
+        collect_replies(socket, local, wait_until, found, buffer);
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+}
+
+/// Finds DTLS responders on the LAN without saturating 2.4 GHz Wi-Fi routers:
+/// 1) Probes existing Windows ARP neighbors first (~10 alive hosts, zero ARP broadcasts).
+/// 2) If `full` is true or nothing answered yet, gently warms ARP across the remaining /24 with
+///    one packet per host and probes only the newly-discovered live IPs on all USUAL_PORTS.
+fn responders(full: bool) -> Vec<SocketAddr> {
     let Some(local) = local_ipv4() else { return Vec::new() };
     let Ok(socket) = UdpSocket::bind((local, 0)).or_else(|_| UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))) else {
         return Vec::new();
     };
     let hello = client_hello();
-    let base = local.octets();
     let mut found = Vec::new();
     let mut buffer = [0u8; 256];
 
-    // Two paced waves: the first triggers ARP and wakes sleeping Wi-Fi units without overflowing
-    // the OS send/ARP queue; the second catches any unit whose first packet was dropped.
-    for wave in 0..2 {
-        if wave > 0 {
-            collect_replies(&socket, local, (Instant::now() + Duration::from_millis(500)).min(deadline), &mut found, &mut buffer);
-            if Instant::now() >= deadline {
-                break;
-            }
-        }
-        for host in 1u16..=254 {
-            let ip = Ipv4Addr::new(base[0], base[1], base[2], host as u8);
-            if ip == local {
-                continue;
-            }
-            for port in USUAL_PORTS {
-                let _ = socket.send_to(&hello, (ip, port));
-            }
-            if host % 16 == 0 {
-                drain_replies(&socket, local, &mut found, &mut buffer);
-                std::thread::sleep(Duration::from_millis(8));
-            }
-        }
-        drain_replies(&socket, local, &mut found, &mut buffer);
+    // Phase 1: probe already-known LAN neighbors first (instant, zero broadcast storm).
+    let known = platform::lan_neighbors(local);
+    probe_ip_list(&socket, local, &known, &hello, &mut found, &mut buffer, Instant::now() + Duration::from_millis(900));
+    if !found.is_empty() && !full {
+        return found;
     }
 
-    collect_replies(&socket, local, deadline, &mut found, &mut buffer);
+    // Phase 2: gently warm ARP on uncached /24 addresses (1 packet per host, not 9) so any
+    // brand-new unit enters the neighbor table without flooding the Wi-Fi radio.
+    let base = local.octets();
+    let mut sent = 0u16;
+    for host in 1u16..=254 {
+        let ip = Ipv4Addr::new(base[0], base[1], base[2], host as u8);
+        if ip == local || known.contains(&ip) {
+            continue;
+        }
+        let _ = socket.send_to(&hello, (ip, 49154));
+        sent += 1;
+        if sent % 8 == 0 {
+            drain_replies(&socket, local, &mut found, &mut buffer);
+            std::thread::sleep(Duration::from_millis(12));
+        }
+    }
+    collect_replies(&socket, local, Instant::now() + Duration::from_millis(350), &mut found, &mut buffer);
+
+    // Probe only newly-resolved alive hosts across all USUAL_PORTS.
+    let extra: Vec<Ipv4Addr> = platform::lan_neighbors(local).into_iter().filter(|ip| !known.contains(ip)).collect();
+    probe_ip_list(&socket, local, &extra, &hello, &mut found, &mut buffer, Instant::now() + Duration::from_millis(900));
     found
 }
 
@@ -390,7 +418,18 @@ fn open_responders(addrs: Vec<SocketAddr>, identity: &Identity) -> Vec<(Found, L
 /// Finds air conditioners on the network and keeps each unit's authenticated DTLS link open so the
 /// caller can reuse it immediately instead of dropping and handshaking a second time.
 pub fn discover_links(identity: &Identity) -> Vec<(Found, Link)> {
-    open_responders(responders(Instant::now() + Duration::from_millis(2600)), identity)
+    // Fast ARP-first pass; only sweeps the rest of /24 when nothing answered.
+    let links = open_responders(responders(false), identity);
+    if !links.is_empty() {
+        return links;
+    }
+    open_responders(responders(true), identity)
+}
+
+/// Full LAN scan (ARP neighbors + gentle /24 sweep) for the user's explicit "Procurar" button,
+/// so even a second AC not yet in the ARP table is discovered without losing already-known ones.
+pub fn discover_all_links(identity: &Identity) -> Vec<(Found, Link)> {
+    open_responders(responders(true), identity)
 }
 
 /// Finds air conditioners on the network, returning only their identities.
