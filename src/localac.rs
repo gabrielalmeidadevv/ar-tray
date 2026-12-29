@@ -13,6 +13,7 @@ use crate::local::{Identity, Link, USUAL_PORTS};
 #[derive(Clone)]
 pub struct Found {
     pub addr: SocketAddr,
+    pub di: String,
     pub name: String,
     pub model: String,
 }
@@ -144,6 +145,7 @@ pub fn read_until(link: &mut Link, with_identity: bool, stop: &dyn Fn() -> bool)
         ("potenciaFim", json!(now)),
         ("energia", lifetime),
         ("ambiente", temp_from(&temp_item, &rep("/temperature/current/0"))),
+        ("externa", outdoor_from(&mode)),
         ("umidade", humidity_from(&humidity)),
         ("modos", supported(&MODES, &mode)),
         ("ventos", supported(&FANS, &wind)),
@@ -177,6 +179,20 @@ fn temp_from(temp_item: &Value, current: &Value) -> Value {
         return integer(text);
     }
     current.get("temperature").and_then(Value::as_f64).map_or(Value::Null, |value| json!(value.round() as i64))
+}
+
+/// Samsung encodes the outdoor unit's temperature in `/mode/vs/0` options as `OutdoorTemp_<n>`,
+/// offset by +55 °C (so `OutdoorTemp_95` is 40 °C). 0 and 255 mean no reading.
+fn outdoor_from(mode: &Value) -> Value {
+    mode["x.com.samsung.da.options"]
+        .as_array()
+        .and_then(|options| {
+            options.iter().filter_map(Value::as_str).find_map(|token| {
+                let raw = token.strip_prefix("OutdoorTemp_")?.parse::<i64>().ok()?;
+                (1..=254).contains(&raw).then(|| json!(raw - 55))
+            })
+        })
+        .unwrap_or(Value::Null)
 }
 
 /// The OCF path and body for one panel change, or None when the local path can't do it (bipe).
@@ -214,9 +230,10 @@ pub fn write_for(key: &str, value: &Value) -> Option<(String, Value)> {
 fn identify(link: &mut Link) -> Result<Found, String> {
     let device = link.get("/oic/d")?;
     let information = link.get("/information/vs/0")?;
+    let di = device.body.get("di").and_then(Value::as_str).unwrap_or_default().to_owned();
     let name = device.body.get("n").and_then(Value::as_str).unwrap_or("Ar-condicionado").to_owned();
     let model = text(&information.body, "x.com.samsung.da.modelNum").unwrap_or_default();
-    Ok(Found { addr: link.remote, name, model })
+    Ok(Found { addr: link.remote, di, name, model })
 }
 
 /// The primary IPv4 of this PC, learned without sending anything.
@@ -255,50 +272,131 @@ fn client_hello() -> Vec<u8> {
     record
 }
 
-/// Sweeps the /24 on the usual secure ports and returns the addresses that answered as DTLS servers.
-fn responders(deadline: Instant) -> Vec<SocketAddr> {
+/// Probes a single host on the usual secure ports — fast path when only the unit's port moved.
+pub fn probe_host(ip: IpAddr, identity: &Identity) -> Vec<(Found, Link)> {
+    let IpAddr::V4(target) = ip else { return Vec::new() };
     let Some(local) = local_ipv4() else { return Vec::new() };
-    let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else { return Vec::new() };
-    let _ = socket.set_read_timeout(Some(Duration::from_millis(300)));
+    let Ok(socket) = UdpSocket::bind((local, 0)).or_else(|_| UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))) else {
+        return Vec::new();
+    };
     let hello = client_hello();
-    let base = local.octets();
-    for host in 1u16..=254 {
-        let ip = Ipv4Addr::new(base[0], base[1], base[2], host as u8);
-        if ip == local {
-            continue;
-        }
-        for port in USUAL_PORTS {
-            let _ = socket.send_to(&hello, (ip, port));
-        }
-    }
     let mut found = Vec::new();
     let mut buffer = [0u8; 256];
-    while Instant::now() < deadline {
-        match socket.recv_from(&mut buffer) {
+    let deadline = Instant::now() + Duration::from_millis(800);
+    for wave in 0..2 {
+        for port in USUAL_PORTS {
+            let _ = socket.send_to(&hello, (target, port));
+        }
+        let listen_until = if wave == 0 { (Instant::now() + Duration::from_millis(300)).min(deadline) } else { deadline };
+        collect_replies(&socket, local, listen_until, &mut found, &mut buffer);
+        if !found.is_empty() || Instant::now() >= deadline {
+            break;
+        }
+    }
+    open_responders(found, identity)
+}
+
+fn drain_replies(socket: &UdpSocket, local: Ipv4Addr, found: &mut Vec<SocketAddr>, buffer: &mut [u8; 256]) {
+    let _ = socket.set_nonblocking(true);
+    loop {
+        match socket.recv_from(buffer) {
             Ok((length, from)) if length > 0 && from.ip() != IpAddr::V4(local) => {
                 if !found.contains(&from) {
                     found.push(from);
                 }
             }
             Ok(_) => {}
-            Err(_) => {}
+            // Windows surfaces ICMP Port Unreachable from closed ports as ConnectionReset; skip it.
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => continue,
+            Err(_) => break,
         }
     }
+    let _ = socket.set_nonblocking(false);
+}
+
+fn collect_replies(socket: &UdpSocket, local: Ipv4Addr, until: Instant, found: &mut Vec<SocketAddr>, buffer: &mut [u8; 256]) {
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(150)));
+    while Instant::now() < until {
+        match socket.recv_from(buffer) {
+            Ok((length, from)) if length > 0 && from.ip() != IpAddr::V4(local) => {
+                if !found.contains(&from) {
+                    found.push(from);
+                }
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
+}
+
+/// Sweeps the /24 on the usual secure ports and returns the addresses that answered as DTLS servers.
+fn responders(deadline: Instant) -> Vec<SocketAddr> {
+    let Some(local) = local_ipv4() else { return Vec::new() };
+    let Ok(socket) = UdpSocket::bind((local, 0)).or_else(|_| UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))) else {
+        return Vec::new();
+    };
+    let hello = client_hello();
+    let base = local.octets();
+    let mut found = Vec::new();
+    let mut buffer = [0u8; 256];
+
+    // Two paced waves: the first triggers ARP and wakes sleeping Wi-Fi units without overflowing
+    // the OS send/ARP queue; the second catches any unit whose first packet was dropped.
+    for wave in 0..2 {
+        if wave > 0 {
+            collect_replies(&socket, local, (Instant::now() + Duration::from_millis(500)).min(deadline), &mut found, &mut buffer);
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        for host in 1u16..=254 {
+            let ip = Ipv4Addr::new(base[0], base[1], base[2], host as u8);
+            if ip == local {
+                continue;
+            }
+            for port in USUAL_PORTS {
+                let _ = socket.send_to(&hello, (ip, port));
+            }
+            if host % 16 == 0 {
+                drain_replies(&socket, local, &mut found, &mut buffer);
+                std::thread::sleep(Duration::from_millis(8));
+            }
+        }
+        drain_replies(&socket, local, &mut found, &mut buffer);
+    }
+
+    collect_replies(&socket, local, deadline, &mut found, &mut buffer);
     found
 }
 
-/// Finds air conditioners on the network, each opened once to read its identity.
-pub fn discover(identity: &Identity) -> Vec<Found> {
+fn open_responders(addrs: Vec<SocketAddr>, identity: &Identity) -> Vec<(Found, Link)> {
     let mut units = Vec::new();
-    for addr in responders(Instant::now() + Duration::from_secs(4)) {
-        if let Ok(mut link) = Link::open(addr, identity)
-            && let Ok(found) = identify(&mut link)
-            && !found.model.is_empty()
-        {
-            units.push(found);
+    for addr in addrs {
+        for attempt in 0..2 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            if let Ok(mut link) = Link::open(addr, identity)
+                && let Ok(found) = identify(&mut link)
+                && !found.model.is_empty()
+            {
+                units.push((found, link));
+                break;
+            }
         }
     }
     units
+}
+
+/// Finds air conditioners on the network and keeps each unit's authenticated DTLS link open so the
+/// caller can reuse it immediately instead of dropping and handshaking a second time.
+pub fn discover_links(identity: &Identity) -> Vec<(Found, Link)> {
+    open_responders(responders(Instant::now() + Duration::from_millis(2600)), identity)
+}
+
+/// Finds air conditioners on the network, returning only their identities.
+#[cfg(test)]
+pub fn discover(identity: &Identity) -> Vec<Found> {
+    discover_links(identity).into_iter().map(|(found, _)| found).collect()
 }
 
 #[cfg(test)]
@@ -333,6 +431,17 @@ mod tests {
         // No reading at all shows as empty, not 0%.
         assert_eq!(humidity_from(&json!({ "x.com.samsung.da.humidity": "0", "x.com.samsung.da.fivepercentHumidity": "0" })), Value::Null);
         assert_eq!(humidity_from(&Value::Null), Value::Null);
+    }
+
+    #[test]
+    fn outdoor_temp_decodes_with_offset() {
+        let rep = json!({ "x.com.samsung.da.options": ["Light_Off", "OutdoorTemp_95", "Volume_Mute"] });
+        assert_eq!(outdoor_from(&rep), json!(40));
+        let freezing = json!({ "x.com.samsung.da.options": ["OutdoorTemp_52"] });
+        assert_eq!(outdoor_from(&freezing), json!(-3));
+        assert_eq!(outdoor_from(&json!({ "x.com.samsung.da.options": ["OutdoorTemp_0"] })), Value::Null);
+        assert_eq!(outdoor_from(&json!({ "x.com.samsung.da.options": ["OutdoorTemp_255"] })), Value::Null);
+        assert_eq!(outdoor_from(&Value::Null), Value::Null);
     }
 
     #[test]
@@ -526,8 +635,23 @@ mod tests {
         let identity = Identity::new().unwrap();
         let found = discover(&identity);
         for unit in &found {
-            println!("achei {} em {} (modelo {})", unit.name, unit.addr, unit.model);
+            println!("achei {} em {} (modelo {}, di {})", unit.name, unit.addr, unit.model, unit.di);
         }
         assert!(!found.is_empty(), "nenhum ar encontrado na rede");
+    }
+
+    // Read-only local read test (never writes):
+    // AR_TRAY_LOCAL=host:porta cargo test local_read -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn local_read() {
+        let addr: SocketAddr = std::env::var("AR_TRAY_LOCAL").expect("defina AR_TRAY_LOCAL=host:porta").parse().unwrap();
+        let identity = Identity::new().unwrap();
+        let mut link = Link::open(addr, &identity).unwrap();
+        let device = read(&mut link).unwrap();
+        println!(
+            "lido: ligado={} temp={} modo={} vento={} ambiente={} externa={} umidade={} potencia={}",
+            device["ligado"], device["temp"], device["modo"], device["vento"], device["ambiente"], device["externa"], device["umidade"], device["potencia"]
+        );
     }
 }

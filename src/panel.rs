@@ -1257,7 +1257,11 @@ impl Panel {
         let name = self.field("nome").as_str().unwrap_or("Ar-condicionado");
         canvas.text(&fonts.fit(name, Style::Semibold, 15.0, 260.0), Style::Semibold, 15.0, 18.0, 30.0, p.text, Align::Left);
         let mut chip_x = 18.0;
-        for (icon, value) in [("thermometer", shown(self.field("ambiente"), "°")), ("droplet", shown(self.field("umidade"), "%"))] {
+        let mut chips = vec![("thermometer", shown(self.field("ambiente"), "°")), ("droplet", shown(self.field("umidade"), "%"))];
+        if self.field("externa").is_number() {
+            chips.push(("sun", shown(self.field("externa"), "°")));
+        }
+        for (icon, value) in chips {
             let width = 30.0 + fonts.measure(&value, Style::Semibold, 12.5) + 10.0;
             canvas.card(chip_x, 40.0, width, 24.0, 12.0, p.card, p.line);
             canvas.icon(icon, chip_x + 15.0, 52.0, 13.0, p.muted);
@@ -1881,7 +1885,7 @@ mod tests {
             "device": {
                 "nome": "Ar da sala", "ligado": true, "temp": 23, "modo": "cool", "vento": "auto", "extra": "windFree",
                 "oscilar": "vertical", "display": "on", "bipe": "off", "autoclean": "on", "filtroAlerta": 500, "filtroUso": 37,
-                "filtroStatus": "normal", "potencia": 640, "energia": 812.4, "ambiente": 27, "umidade": 58,
+                "filtroStatus": "normal", "potencia": 640, "energia": 812.4, "ambiente": 27, "externa": 34, "umidade": 58,
                 "modos": ["cool", "dry", "wind", "auto", "heat"], "extras": ["off", "windFree", "windFreeSleep", "sleep", "speed"],
             },
             "syncing": false, "held": [], "error": null, "updatedAt": 0, "account": "ready", "devices": [], "loginError": false,

@@ -211,6 +211,7 @@ fn read_device(main: &Value) -> Device {
         ("potenciaFim", report["end"].clone()),
         ("energia", energy.unwrap_or(Value::Null)),
         ("ambiente", number(&attribute("temperatureMeasurement", "temperature"))),
+        ("externa", number(&attribute("samsungce.outdoorTemperatureMeasurement", "outdoorTemperature"))),
         ("umidade", number(&attribute("relativeHumidityMeasurement", "humidity"))),
         ("modos", attribute("airConditionerMode", "supportedAcModes")),
         ("ventos", attribute("airConditionerFanMode", "supportedAcFanModes")),
@@ -351,7 +352,7 @@ impl DemoUnit {
             "nome": "Ar da sala (demonstração)", "ligado": true, "temp": 23, "modo": "cool", "vento": "auto",
             "extra": "windFree", "oscilar": "vertical", "display": "on", "bipe": "off", "autoclean": "on",
             "filtroAlerta": 500, "filtroUso": 37, "filtroStatus": "normal", "potencia": 640, "energia": 812.4,
-            "ambiente": 27, "umidade": 58,
+            "ambiente": 27, "externa": 34, "umidade": 58,
             "modos": ["cool", "dry", "wind", "auto", "heat"], "ventos": ["auto", "low", "medium", "high", "turbo"],
             "oscilacoes": ["fixed", "vertical", "horizontal", "all"], "extras": ["off", "windFree", "windFreeSleep", "sleep", "speed"],
         });
@@ -386,6 +387,22 @@ fn order(changes: &[(String, Value)]) -> Vec<(String, Value)> {
         }
     }
     ordered
+}
+
+/// Picks which discovered unit corresponds to the saved/chosen AC: exact OCF device id first,
+/// then the same IP (port-only move), then the sole unit on the LAN (DHCP move without cloud).
+fn pick_unit(units: &[Found], chosen_id: Option<&str>, old_addr: Option<SocketAddr>) -> Option<usize> {
+    if let Some(id) = chosen_id.filter(|id| !id.is_empty())
+        && let Some(index) = units.iter().position(|unit| !unit.di.is_empty() && unit.di == id)
+    {
+        return Some(index);
+    }
+    if let Some(old) = old_addr
+        && let Some(index) = units.iter().position(|unit| unit.addr.ip() == old.ip())
+    {
+        return Some(index);
+    }
+    (units.len() == 1).then_some(0)
 }
 
 const DISCOVERY_COOLDOWN: Duration = Duration::from_secs(45);
@@ -430,8 +447,9 @@ impl HybridUnit {
         changes.iter().all(|(key, value)| localac::write_for(key, value).is_some())
     }
 
-    /// Reuses the open session, opening one if needed. The secure port moves when the unit restarts,
-    /// so a failed open looks for the same host again before giving up.
+    /// Reuses the open session, opening one if needed. If the unit's port or IP moved (reboot or
+    /// DHCP), tries the same IP's usual ports first and then a full LAN sweep, reusing the already
+    /// authenticated DTLS link instead of closing and handshaking a second time.
     fn open(&mut self) -> Result<&mut Link, String> {
         if self.identity.is_none() {
             return Err("sem identidade local".into());
@@ -441,15 +459,35 @@ impl HybridUnit {
             let identity = self.identity.as_ref().unwrap();
             match Link::open(addr, identity) {
                 Ok(link) => self.session = Some(link),
-                Err(first) => match localac::discover(identity).into_iter().find(|unit| unit.addr.ip() == addr.ip()) {
-                    Some(found) => {
-                        let link = Link::open(found.addr, identity).map_err(|_| first.clone())?;
-                        self.session = Some(link);
-                        self.addr = Some(found.addr);
-                        settings::set_local_addr(&self.settings, Some(&found.addr.to_string()));
+                Err(first) => {
+                    if self.cooldown_until.is_some_and(|at| Instant::now() < at) {
+                        return Err(first);
                     }
-                    None => return Err(first),
-                },
+                    let chosen_id = self.cloud.chosen().map(|(id, _)| id);
+                    // Fast path: check only the known IP on USUAL_PORTS before sweeping the whole /24.
+                    let mut discovered = localac::probe_host(addr.ip(), identity);
+                    let mut picked = {
+                        let infos: Vec<Found> = discovered.iter().map(|(found, _)| found.clone()).collect();
+                        pick_unit(&infos, chosen_id.as_deref(), Some(addr))
+                    };
+                    if picked.is_none() {
+                        discovered = localac::discover_links(identity);
+                        self.cooldown_until = Some(Instant::now() + DISCOVERY_COOLDOWN);
+                        let infos: Vec<Found> = discovered.iter().map(|(found, _)| found.clone()).collect();
+                        picked = pick_unit(&infos, chosen_id.as_deref(), Some(addr));
+                        self.units = infos;
+                    }
+                    match picked {
+                        Some(index) => {
+                            let (found, link) = discovered.swap_remove(index);
+                            self.session = Some(link);
+                            self.addr = Some(found.addr);
+                            settings::set_local_addr(&self.settings, Some(&found.addr.to_string()));
+                            log::line(format_args!("local: reencontrado em {}", found.addr));
+                        }
+                        None => return Err(first),
+                    }
+                }
             }
         }
         Ok(self.session.as_mut().unwrap())
@@ -485,13 +523,17 @@ impl HybridUnit {
         // it returns at once and does not block the next click on a heavy read.
         if changes.is_empty() {
             // A session the unit dropped (after the PC slept, say) is reopened once before giving up.
+            // If we didn't even have an open session, `open()` already tried rediscovery — no point
+            // paying a second full timeout right away.
+            let had_session = self.session.is_some();
             let read = match self.read_local() {
                 Ok(read) => read,
-                Err(error) => {
+                Err(error) if had_session => {
                     log::line(format_args!("local: {error}; reabrindo a sessão"));
                     self.session = None;
                     self.read_local().map_err(|_| error)?
                 }
+                Err(error) => return Err(error),
             };
             let device = match read {
                 Some(device) => device,
@@ -501,7 +543,11 @@ impl HybridUnit {
             return Ok(Outcome { device, pending: vec![] });
         }
         let ordered = order(changes);
+        let had_session = self.session.is_some();
         if let Err(error) = self.send_all(&ordered) {
+            if !had_session {
+                return Err(error);
+            }
             log::line(format_args!("local: {error}; reabrindo a sessão"));
             self.session = None;
             self.send_all(&ordered).map_err(|_| error)?;
@@ -533,17 +579,20 @@ impl HybridUnit {
         let Some(identity) = self.identity.as_ref() else {
             return;
         };
-        self.units = localac::discover(identity);
+        let mut discovered = localac::discover_links(identity);
         self.cooldown_until = Some(Instant::now() + DISCOVERY_COOLDOWN);
-        match self.units.len() {
-            0 => self.status = "Nenhum ar encontrado na rede".into(),
-            1 => {
-                let unit = self.units[0].clone();
-                self.addr = Some(unit.addr);
-                settings::set_local_addr(&self.settings, Some(&unit.addr.to_string()));
-                self.status = format!("Achei {} na rede", unit.name);
-            }
-            many => self.status = format!("{many} ares na rede, escolha um"),
+        self.units = discovered.iter().map(|(found, _)| found.clone()).collect();
+        let chosen_id = self.cloud.chosen().map(|(id, _)| id);
+        if let Some(index) = pick_unit(&self.units, chosen_id.as_deref(), self.addr) {
+            let (unit, link) = discovered.swap_remove(index);
+            self.addr = Some(unit.addr);
+            self.session = Some(link);
+            settings::set_local_addr(&self.settings, Some(&unit.addr.to_string()));
+            self.status = format!("Achei {} na rede", unit.name);
+        } else if self.units.is_empty() {
+            self.status = "Nenhum ar encontrado na rede".into();
+        } else {
+            self.status = format!("{} ares na rede, escolha um", self.units.len());
         }
     }
 }
@@ -686,13 +735,30 @@ mod tests {
             "thermostatCoolingSetpoint": { "coolingSetpoint": { "value": 23.0 } },
             "audioVolume": { "volume": { "value": 0 } },
             "powerConsumptionReport": { "powerConsumption": { "value": { "power": 512, "energy": 812345 } } },
+            "samsungce.outdoorTemperatureMeasurement": { "outdoorTemperature": { "value": 39.0 } },
         });
         let device = read_device(&main);
         assert_eq!(device["ligado"], json!(true));
         assert_eq!(device["temp"], json!(23));
         assert_eq!(device["bipe"], json!("off"));
         assert_eq!(device["energia"], json!(812.3));
+        assert_eq!(device["externa"], json!(39));
         assert_eq!(device["modo"], Value::Null);
         assert!(unconfirmed(&[change("temp", json!(23))], &device).is_empty());
+    }
+
+    #[test]
+    fn picks_the_right_unit_after_ip_or_port_change() {
+        let unit = |addr: &str, di: &str| Found { addr: addr.parse().unwrap(), di: di.into(), name: "AC".into(), model: "M".into() };
+        let two = vec![unit("192.168.1.100:49154", "uuid-a"), unit("192.168.1.105:49153", "uuid-b")];
+        // Matches exact OCF device id even when both IP and port moved and two units exist.
+        assert_eq!(pick_unit(&two, Some("uuid-a"), Some("192.168.1.102:49154".parse().unwrap())), Some(0));
+        // Falls back to same IP when no cloud id is set (port-only move).
+        assert_eq!(pick_unit(&two, None, Some("192.168.1.105:49154".parse().unwrap())), Some(1));
+        // Refuses to guess among multiple units when neither id nor IP matches.
+        assert_eq!(pick_unit(&two, None, Some("192.168.1.102:49154".parse().unwrap())), None);
+        // Accepts the sole unit on the LAN when DHCP moved its IP without cloud login.
+        let one = vec![unit("192.168.1.100:49154", "uuid-a")];
+        assert_eq!(pick_unit(&one, None, Some("192.168.1.102:49154".parse().unwrap())), Some(0));
     }
 }
