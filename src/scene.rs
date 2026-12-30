@@ -6,7 +6,7 @@
 
 use std::f32::consts::TAU;
 
-use tiny_skia::{LineCap, Path, PathBuilder, Stroke, StrokeDash, Transform};
+use tiny_skia::{LineCap, Path, PathBuilder, Stroke, Transform};
 
 use crate::gfx::{Align, Canvas, Rgba, Style, ellipse, linear, paint, radial, rounded, solid};
 
@@ -224,31 +224,31 @@ struct Face {
     light: f32,
 }
 
-/// One strand of air: where it leaves the outlet and how it differs from its neighbors.
+/// One sleek aerodynamic streamline leaving the outlet.
 struct Strand {
     along: f32,
-    /// The order in which strands join as the fan gets stronger, spread across the outlet.
+    /// The order in which streamlines join as the fan gets stronger, spread across the outlet.
     rank: f32,
     spread: f32,
     tilt: f32,
     reach: f32,
     wave: f32,
     wave_phase: f32,
-    dash: f32,
-    gap: f32,
-    pulse_width: f32,
-    pulse_opacity: f32,
-    line_width: f32,
-    line_opacity: f32,
+    width: f32,
+    opacity: f32,
     phase: f32,
 }
 
-struct Mote {
+/// One soft drifting mist cloud or micro-shimmer for WindFree.
+struct Puff {
     start: (f32, f32),
     travel: (f32, f32),
-    radius: f32,
+    rx: f32,
+    ry: f32,
+    opacity: f32,
     seconds: f32,
     phase: f32,
+    shimmer: bool,
 }
 
 pub struct Scene {
@@ -259,7 +259,7 @@ pub struct Scene {
     top: Transform,
     holes: Path,
     strands: Vec<Strand>,
-    motes: Vec<Mote>,
+    puffs: Vec<Puff>,
     mist: (f32, f32),
 }
 
@@ -343,45 +343,74 @@ impl Scene {
         let holes = holes.finish().expect("furos");
 
         let mut random = Random(0x005e_eda1);
-        let count = 30;
-        // Bit-reversed order: the first strands to show are already spread across the outlet.
+        let count = 7;
+        // Bit-reversed order: even on Low, the visible streamlines span the outlet symmetrically.
         let mut order: Vec<usize> = (0..count).collect();
         order.sort_by_key(|&index| (index as u32).reverse_bits());
         let strands = (0..count)
             .map(|index| {
-                let along = index as f32 / (count - 1) as f32;
-                let side = (along - 0.5).abs() * 2.0;
+                let along = 0.08 + 0.84 * (index as f32 / (count - 1) as f32);
+                let centered = (along - 0.5) * 2.0;
+                let side = centered.abs();
                 let fade = 1.0 - side * 0.45;
                 Strand {
                     along,
                     rank: order.iter().position(|&other| other == index).unwrap_or(index) as f32,
-                    // The strands fan out, and the middle ones reach furthest.
-                    spread: (along - 0.5) * 80.0 + random.range(-3.0, 3.0),
-                    tilt: random.range(-5.0, 5.0),
-                    reach: (1.0 - 0.3 * side * side) * random.range(0.88, 1.06),
-                    wave: random.range(1.2, 3.0),
-                    wave_phase: random.next(),
-                    dash: random.range(20.0, 42.0),
-                    gap: random.range(50.0, 96.0),
-                    pulse_width: random.range(1.5, 3.0),
-                    pulse_opacity: random.range(0.45, 0.8) * fade,
-                    line_width: random.range(0.9, 2.0),
-                    line_opacity: random.range(0.13, 0.26) * fade,
+                    // Cohesive fluid flare — gentle outward curve, center reaches furthest.
+                    spread: centered * 24.0 + random.range(-1.2, 1.2),
+                    tilt: random.range(-2.0, 2.0),
+                    reach: (1.0 - 0.22 * side * side) * random.range(0.95, 1.04),
+                    wave: random.range(2.6, 4.0),
+                    wave_phase: along * 1.15 + random.range(-0.1, 0.1),
+                    width: random.range(1.5, 2.1) * (1.0 - 0.18 * side),
+                    opacity: random.range(0.72, 0.94) * fade,
                     phase: random.next(),
                 }
             })
             .collect();
-        let motes = (0..48)
-            .map(|_| {
-                let x = random.range(10.0, W - 10.0);
-                let start = camera.project(v3(x, random.range(-2.0, 4.0), D - 6.0));
-                let drift = v3((x - W / 2.0) * 0.1 + random.range(-5.0, 5.0), -random.range(20.0, 52.0), random.range(10.0, 26.0));
-                let travel = (dot(camera.across, drift), dot(camera.down, drift));
-                Mote { start, travel, radius: random.range(0.8, 1.7), seconds: random.range(3.6, 7.2), phase: random.next() }
-            })
-            .collect();
 
-        Self { camera, outline, faces, front, top, holes, strands, motes, mist: camera.project(v3(W * 0.5, -6.0, D + 6.0)) }
+        // WindFree: layered translucent vapor clouds plus delicate crystalline shimmers.
+        let mut puffs = Vec::with_capacity(34);
+        for index in 0..16 {
+            let u = (index as f32 + 0.5) / 16.0;
+            let x = 14.0 + u * (W - 28.0) + random.range(-6.0, 6.0);
+            let y = random.range(H * 0.22, H * 0.58);
+            let start = camera.project(v3(x, y, D + 2.0));
+            let drift = v3((x - W / 2.0) * 0.08 + random.range(-4.0, 4.0), -random.range(24.0, 48.0), random.range(12.0, 26.0));
+            let travel = (dot(camera.across, drift), dot(camera.down, drift));
+            let rx = random.range(16.0, 28.0);
+            let ry = random.range(10.0, 17.0);
+            puffs.push(Puff {
+                start,
+                travel,
+                rx,
+                ry,
+                opacity: random.range(0.055, 0.105),
+                seconds: random.range(4.4, 7.6),
+                phase: random.next(),
+                shimmer: false,
+            });
+        }
+        for _ in 0..18 {
+            let x = random.range(14.0, W - 14.0);
+            let y = random.range(H * 0.18, H * 0.54);
+            let start = camera.project(v3(x, y, D + 2.0));
+            let drift = v3((x - W / 2.0) * 0.09 + random.range(-4.0, 4.0), -random.range(22.0, 50.0), random.range(10.0, 24.0));
+            let travel = (dot(camera.across, drift), dot(camera.down, drift));
+            let r = random.range(0.9, 1.5);
+            puffs.push(Puff {
+                start,
+                travel,
+                rx: r,
+                ry: r,
+                opacity: random.range(0.28, 0.52),
+                seconds: random.range(4.0, 7.2),
+                phase: random.next(),
+                shimmer: true,
+            });
+        }
+
+        Self { camera, outline, faces, front, top, holes, strands, puffs, mist: camera.project(v3(W * 0.5, H * 0.34, D + 6.0)) }
     }
 
     /// Maps the scene into a box of the panel.
@@ -513,74 +542,208 @@ impl Scene {
         }
     }
 
-    /// Air leaves the outlet in the blade and vane direction, sinks as it cools the room and
-    /// ripples on its way, each strand fading out before its tip.
-    fn draw_blade_air(&self, canvas: &mut Canvas, look: &Look, presence: f32) {
+    /// Projects a point along a 3D airflow streamline leaving the outlet at `along` (0..1).
+    /// Flare grows non-linearly with `s` so air curves smoothly outward like real fluid flow.
+    fn flow_point(&self, look: &Look, along: f32, spread_deg: f32, tilt_deg: f32, reach: f32, wave_amp: f32, wave_phase: f32, s: f32) -> (f32, f32) {
         let (ox, ot, ow, oh) = OUTLET;
         let outlet_y = H - (ot + oh);
-        // A stronger fan sends more, longer, brighter and thicker air, reaching down toward the setpoint.
+        let flare = spread_deg * (0.45 + 0.55 * s);
+        let yaw = (look.air_yaw + flare).to_radians();
+        let pitch = (look.air_pitch + tilt_deg).to_radians();
+        let direction = v3(pitch.cos() * yaw.sin(), -pitch.sin(), pitch.cos() * yaw.cos());
+        let side = v3(yaw.cos(), 0.0, -yaw.sin());
+        let start = v3(ox + 5.0 + along * (ow - 10.0), outlet_y + 0.5, D + 1.0);
+        let ripple = (TAU * (0.62 * s - look.flow_phase * 0.52 + wave_phase)).sin() * wave_amp * s * s;
+        let sink = 0.16 * reach * s * s;
+        self.camera.project(v3(
+            start.x + direction.x * reach * s + side.x * ripple,
+            start.y + direction.y * reach * s - sink + ripple * 0.15,
+            start.z + direction.z * reach * s + side.z * ripple,
+        ))
+    }
+
+    /// Volumetric translucent air curtains + silky feathered flow waves, steered in 3D by the blade
+    /// and vanes. Zero blunt dash cuts and zero stepped edges: 7 ultra-faint nested layers dissolve
+    /// seamlessly on both dark and light themes.
+    fn draw_blade_air(&self, canvas: &mut Canvas, look: &Look, presence: f32) {
         let force = look.flow_strength;
-        let length = 54.0 + 50.0 * force;
-        let shown = 10.0 + 20.0 * ((force - 0.5) / 0.65).clamp(0.0, 1.0);
-        let brightness = 0.55 + 0.5 * force;
-        let thickness = 0.8 + 0.35 * force;
+        let length = 56.0 + 44.0 * force;
+        let strength = (0.55 + 0.45 * force) * presence;
+        let luminous = if look.light {
+            look.tint.mix(Rgba::hex(0xffffff), 0.16)
+        } else {
+            look.tint.mix(Rgba::hex(0xffffff), 0.48)
+        };
+        let core_white = if look.light {
+            look.tint
+        } else {
+            look.tint.mix(Rgba::hex(0xffffff), 0.70)
+        };
+
+        // 1. Subtle light spill right at the vent mouth where the conditioned air emerges.
+        let vent_center = self.flow_point(look, 0.5, 0.0, 0.0, length, 0.0, 0.0, 0.04);
+        let mouth_alpha = (if look.light { 0.13 } else { 0.22 }) * strength;
+        canvas.fill(
+            &ellipse(vent_center.0, vent_center.1 + 4.0, 86.0, 13.0),
+            &paint(radial(
+                vent_center.0,
+                vent_center.1 + 4.0,
+                86.0,
+                13.0,
+                &[(0.0, luminous.alpha(mouth_alpha)), (0.5, look.tint.alpha(mouth_alpha * 0.4)), (1.0, look.tint.alpha(0.0))],
+            )),
+        );
+
+        // 2. Seven finely-stepped ultra-soft volumetric air layers: stacking ~2.5% alpha layers
+        //    creates a seamless Gaussian-feathered light cone with zero visible polygon edges.
+        let breathe = 1.0 + 0.05 * (TAU * look.flow_phase * 0.5).sin();
+        let light_boost = if look.light { 1.05 } else { 1.0 };
+        let layers = 7usize;
+        for layer in 0..layers {
+            let t = layer as f32 / (layers - 1) as f32; // 0 = widest outer veil, 1 = narrowest core
+            let inset = 0.34 * t;
+            let (a0, a1) = (inset, 1.0 - inset);
+            let spread_k = 36.0 * (1.0 - 0.65 * t);
+            let depth_k = 1.06 - 0.28 * t;
+            let base_alpha = (0.022 + 0.018 * t) * strength * breathe * light_boost;
+            let plume_reach = length * depth_k;
+            let mut poly = Vec::with_capacity(28);
+            for step in 0..=8 {
+                let s = step as f32 / 8.0;
+                poly.push(self.flow_point(look, a0, -spread_k, 0.0, plume_reach * 0.86, 2.2, 0.0, s));
+            }
+            for step in 1..8 {
+                let u = step as f32 / 8.0;
+                let along = a0 + (a1 - a0) * u;
+                let c = (u - 0.5) * 2.0;
+                let jet = 1.0 - 0.14 * c * c;
+                poly.push(self.flow_point(look, along, c * spread_k, 0.0, plume_reach * jet, 2.2, u * 0.8, 1.0));
+            }
+            for step in (0..=8).rev() {
+                let s = step as f32 / 8.0;
+                poly.push(self.flow_point(look, a1, spread_k, 0.0, plume_reach * 0.86, 2.2, 0.8, s));
+            }
+            if let Some(path) = polygon(&poly) {
+                let from = self.flow_point(look, 0.5, 0.0, 0.0, plume_reach, 0.0, 0.0, 0.0);
+                let to = self.flow_point(look, 0.5, 0.0, 0.0, plume_reach, 0.0, 0.0, 0.92);
+                canvas.fill(
+                    &path,
+                    &paint(linear(
+                        from,
+                        to,
+                        &[
+                            (0.0, luminous.alpha(base_alpha * 0.4)),
+                            (0.10, luminous.alpha(base_alpha)),
+                            (0.42, look.tint.alpha(base_alpha * 0.55)),
+                            (0.76, look.tint.alpha(base_alpha * 0.14)),
+                            (1.0, look.tint.alpha(0.0)),
+                        ],
+                    )),
+                );
+            }
+        }
+
+        // 3. Sleek silk streamlines with travelling feathered light waves (no harsh StrokeDash).
+        let shown = 4.0 + 3.0 * ((force - 0.5) / 0.65).clamp(0.0, 1.0);
+        let thickness = 0.85 + 0.30 * force;
         for strand in &self.strands {
-            // Strands join and leave one at a time as the strength eases, never all at once.
             let visible = (shown - strand.rank).clamp(0.0, 1.0);
             if visible <= 0.0 {
                 continue;
             }
-            let yaw = (look.air_yaw + strand.spread).to_radians();
-            let pitch = (look.air_pitch + strand.tilt).to_radians();
-            let direction = v3(pitch.cos() * yaw.sin(), -pitch.sin(), pitch.cos() * yaw.cos());
-            let side = v3(yaw.cos(), 0.0, -yaw.sin());
             let reach = length * strand.reach;
-            let start = v3(ox + 5.0 + strand.along * (ow - 10.0), outlet_y + 0.5, D + 1.0);
-            let points: Vec<(f32, f32)> = (0..=7)
-                .map(|step| {
-                    let s = step as f32 / 7.0;
-                    let ripple = (TAU * (0.9 * s - look.flow_phase * 0.6 + strand.wave_phase)).sin() * strand.wave * s;
-                    let sink = 0.16 * reach * s * s;
-                    self.camera.project(v3(
-                        start.x + direction.x * reach * s + side.x * ripple,
-                        start.y + direction.y * reach * s - sink + ripple * 0.2,
-                        start.z + direction.z * reach * s + side.z * ripple,
-                    ))
-                })
-                .collect();
-            let Some(path) = through(&points) else { continue };
-            let (from, to) = (points[0], points[points.len() - 1]);
-            // Air eases out of the outlet, then thins away before its tip.
-            let fall = |opacity: f32| {
-                let color = look.tint.alpha(opacity * presence * visible * brightness);
-                paint(linear(from, to, &[(0.0, color.alpha(0.3)), (0.07, color), (0.6, color.alpha(0.85)), (0.88, color.alpha(0.3)), (1.0, color.alpha(0.0))]))
-            };
-            let base = Stroke { width: strand.line_width * thickness, line_cap: LineCap::Round, ..Stroke::default() };
-            canvas.stroke_with(&path, &fall(strand.line_opacity), &base, Transform::identity());
-            let cycle = strand.dash + strand.gap;
-            let progress = (look.flow_phase + strand.phase).fract();
-            let dash = StrokeDash::new(vec![strand.dash, strand.gap], -cycle * progress);
-            // A wide faint pass under the bright one stands in for a glow.
-            for (widen, opacity) in [(3.0, 0.2), (1.0, 1.0)] {
-                let pulse = Stroke { width: strand.pulse_width * thickness * widen, line_cap: LineCap::Round, dash: dash.clone(), ..Stroke::default() };
-                canvas.stroke_with(&path, &fall(strand.pulse_opacity * opacity), &pulse, Transform::identity());
+            let sample = |s: f32| self.flow_point(look, strand.along, strand.spread, strand.tilt, reach, strand.wave, strand.wave_phase, s);
+
+            // Ultra-subtle continuous aerodynamic guide curve.
+            let full_pts: Vec<(f32, f32)> = (0..=9).map(|i| sample(i as f32 / 9.0)).collect();
+            if let Some(path) = through(&full_pts) {
+                let (from, to) = (full_pts[0], full_pts[full_pts.len() - 1]);
+                let guide_alpha = (if look.light { 0.12 } else { 0.09 }) * strand.opacity * visible * strength;
+                let guide_color = look.tint.alpha(guide_alpha);
+                let guide_paint = paint(linear(
+                    from,
+                    to,
+                    &[(0.0, guide_color.alpha(0.0)), (0.14, guide_color), (0.60, guide_color.alpha(0.45)), (1.0, guide_color.alpha(0.0))],
+                ));
+                let stroke = Stroke { width: 0.85 * thickness, line_cap: LineCap::Round, ..Stroke::default() };
+                canvas.stroke_with(&path, &guide_paint, &stroke, Transform::identity());
+            }
+
+            // Two smooth travelling silk pulses along each curve, softly feathered at tail & nose.
+            let seg_len = 0.44;
+            for copy in 0..2 {
+                let head = (look.flow_phase * 0.82 + strand.phase + copy as f32 * 0.5).fract() * (1.0 + seg_len);
+                let s0 = (head - seg_len).max(0.0);
+                let s1 = head.min(1.0);
+                if s1 - s0 < 0.04 {
+                    continue;
+                }
+                let seg_pts: Vec<(f32, f32)> = (0..=7).map(|i| sample(s0 + (s1 - s0) * i as f32 / 7.0)).collect();
+                let Some(seg_path) = through(&seg_pts) else { continue };
+                let (from, to) = (seg_pts[0], seg_pts[seg_pts.len() - 1]);
+                let mid_s = (s0 + s1) * 0.5;
+                let env = smooth(mid_s / 0.18) * (1.0 - smooth((mid_s - 0.50) / 0.50));
+                let wave_alpha = strand.opacity * visible * strength * env;
+                if wave_alpha < 0.01 {
+                    continue;
+                }
+                // Soft wide air-bloom underneath + crisp luminous silk ribbon on top.
+                for &(widen, alpha_k, color) in &[
+                    (4.4_f32, if look.light { 0.16 } else { 0.22 }, look.tint),
+                    (1.0_f32, if look.light { 0.68 } else { 0.84 }, core_white),
+                ] {
+                    let c = color.alpha(wave_alpha * alpha_k);
+                    let brush = paint(linear(
+                        from,
+                        to,
+                        &[(0.0, c.alpha(0.0)), (0.35, c.alpha(0.75)), (0.65, c), (0.88, c.alpha(0.45)), (1.0, c.alpha(0.0))],
+                    ));
+                    let stroke = Stroke { width: strand.width * thickness * widen, line_cap: LineCap::Round, ..Stroke::default() };
+                    canvas.stroke_with(&seg_path, &brush, &stroke, Transform::identity());
+                }
             }
         }
     }
 
-    /// WindFree: the blade stays shut and the air seeps out as a slow mist.
+    /// WindFree: the blade stays shut and soft translucent mist drifts gently from the micro-holes.
     fn draw_seep(&self, canvas: &mut Canvas, look: &Look, seconds: f32, strength: f32) {
-        let mist = look.tint.alpha(0.07 * strength);
         let (mx, my) = self.mist;
-        canvas.fill(&ellipse(mx, my + 8.0, 96.0, 12.0), &paint(radial(mx, my + 8.0, 96.0, 12.0, &[(0.0, mist), (1.0, mist.alpha(0.0))])));
-        for mote in &self.motes {
-            let t = (seconds / mote.seconds + mote.phase).fract();
+        let breathe = 0.88 + 0.12 * (seconds * 1.1).sin();
+        let mist_tint = if look.light { look.tint } else { look.tint.mix(Rgba::hex(0xffffff), 0.30) };
+        let light_k = if look.light { 1.15 } else { 1.12 };
+
+        // Soft layered mist halo emerging across the perforated front face and draping below.
+        for &(dy, rx, ry, alpha) in &[
+            (2.0_f32, 92.0_f32, 24.0_f32, 0.12_f32),
+            (20.0_f32, 108.0_f32, 28.0_f32, 0.095_f32),
+            (38.0_f32, 98.0_f32, 22.0_f32, 0.058_f32),
+        ] {
+            let c = mist_tint.alpha(alpha * strength * breathe * light_k);
+            canvas.fill(
+                &ellipse(mx, my + dy, rx, ry),
+                &paint(radial(mx, my + dy, rx, ry, &[(0.0, c), (0.55, c.alpha(0.42)), (1.0, c.alpha(0.0))])),
+            );
+        }
+
+        // Drifting soft vapor clouds + a few tiny crystalline air shimmers.
+        let shimmer_tint = if look.light { look.tint } else { look.tint.mix(Rgba::hex(0xffffff), 0.65) };
+        for puff in &self.puffs {
+            let t = (seconds / puff.seconds + puff.phase).fract();
             let travel = smooth(t);
-            let opacity = if t < 0.3 { t / 0.3 } else { 1.0 - (t - 0.3) / 0.7 } * 0.85 * strength;
-            let (x, y) = (mote.start.0 + mote.travel.0 * travel, mote.start.1 + mote.travel.1 * travel);
-            let radius = mote.radius * 1.8;
-            let color = look.tint.alpha(opacity);
-            canvas.fill(&ellipse(x, y, radius, radius), &paint(radial(x, y, radius, radius, &[(0.0, color), (0.5, color.alpha(0.6)), (1.0, color.alpha(0.0))])));
+            let env = if t < 0.25 { t / 0.25 } else { 1.0 - (t - 0.25) / 0.75 };
+            let alpha = env * puff.opacity * strength * light_k;
+            if alpha < 0.005 {
+                continue;
+            }
+            let sway = (TAU * (t + puff.phase)).sin() * if puff.shimmer { 2.5 } else { 5.0 } * travel;
+            let (x, y) = (puff.start.0 + puff.travel.0 * travel + sway, puff.start.1 + puff.travel.1 * travel);
+            let grow = if puff.shimmer { 1.0 } else { 0.8 + 0.45 * travel };
+            let (rx, ry) = (puff.rx * grow, puff.ry * grow);
+            let color = (if puff.shimmer { shimmer_tint } else { mist_tint }).alpha(alpha);
+            canvas.fill(
+                &ellipse(x, y, rx, ry),
+                &paint(radial(x, y, rx, ry, &[(0.0, color), (0.5, color.alpha(0.4)), (1.0, color.alpha(0.0))])),
+            );
         }
     }
 }
