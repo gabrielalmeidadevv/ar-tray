@@ -311,7 +311,14 @@ pub fn tooltip_for(view: &Value) -> String {
         return APP_NAME.into();
     }
     let name = device["nome"].as_str().unwrap_or("Ar-condicionado");
-    let power = if device["ligado"] == true { format!("ligado, {} °C", shown(&device["temp"])) } else { "desligado".into() };
+    let power = if device["ligado"] == true {
+        match device["potencia"].as_f64() {
+            Some(watts) => format!("ligado, {} °C ({} W)", shown(&device["temp"]), watts.round() as i64),
+            None => format!("ligado, {} °C", shown(&device["temp"])),
+        }
+    } else {
+        "desligado".into()
+    };
     let mut room = format!("Sala: {} °C, umidade {}%", shown(&device["ambiente"]), shown(&device["umidade"]));
     if device["externa"].is_number() {
         room.push_str(&format!(", fora {} °C", shown(&device["externa"])));
@@ -355,8 +362,8 @@ mod tests {
     fn tooltip_shows_dashes_for_missing_readings() {
         let view = json!({ "account": "ready", "device": { "nome": "Ar da sala", "ligado": true, "temp": 23, "ambiente": 27 } });
         assert_eq!(tooltip_for(&view), "Ar da sala: ligado, 23 °C\nSala: 27 °C, umidade -%");
-        let with_outdoor = json!({ "account": "ready", "device": { "nome": "Ar da sala", "ligado": true, "temp": 23, "ambiente": 27, "umidade": 58, "externa": 39 } });
-        assert_eq!(tooltip_for(&with_outdoor), "Ar da sala: ligado, 23 °C\nSala: 27 °C, umidade 58%, fora 39 °C");
+        let with_outdoor = json!({ "account": "ready", "device": { "nome": "Ar da sala", "ligado": true, "temp": 23, "ambiente": 27, "umidade": 58, "externa": 39, "potencia": 238 } });
+        assert_eq!(tooltip_for(&with_outdoor), "Ar da sala: ligado, 23 °C (238 W)\nSala: 27 °C, umidade 58%, fora 39 °C");
         assert_eq!(tooltip_for(&Value::Null), APP_NAME);
         assert_eq!(tooltip_for(&json!({ "account": "signedOut" })), "Painel do Ar\nConecte sua conta Samsung");
     }

@@ -906,6 +906,11 @@ impl Panel {
                 return (row >= 0.0 && (row as usize) < count).then_some(Hit::Item(row as usize));
             }
         }
+        if let Some((_, _, rect, _)) = self.header_chips().into_iter().find(|(_, _, _, clickable)| *clickable)
+            && inside(x, y, rect)
+        {
+            return Some(Hit::OpenEnergy);
+        }
         let candidates = [
             (inside_circle(x, y, HEADER_POWER, 22.0), Hit::Power),
             (inside_circle(x, y, TEMP_DOWN, 23.0), Hit::TempDown),
@@ -1250,6 +1255,28 @@ impl Panel {
         self.scene.draw_unit(&mut hero, &look, !animated);
     }
 
+    fn header_chips(&self) -> Vec<(&'static str, String, (f32, f32, f32, f32), bool)> {
+        let fonts = fonts();
+        let mut items: Vec<(&'static str, String, bool)> = vec![
+            ("thermometer", shown(self.field("ambiente"), "°"), false),
+            ("droplet", shown(self.field("umidade"), "%"), false),
+        ];
+        if self.field("externa").is_number() {
+            items.push(("sun", shown(self.field("externa"), "°"), false));
+        }
+        if let Some(watts) = self.field("potencia").as_f64() {
+            items.push(("zap", format!("{} W", thousands(watts.round() as i64)), true));
+        }
+        let mut x = 18.0;
+        let mut out = Vec::with_capacity(items.len());
+        for (icon, value, clickable) in items {
+            let width = 23.5 + fonts.measure(&value, Style::Semibold, 12.5) + 9.5;
+            out.push((icon, value, (x, 40.0, width, 24.0), clickable));
+            x += width + 5.0;
+        }
+        out
+    }
+
     fn draw_main(&mut self, canvas: &mut Canvas) {
         let p = self.palette;
         self.draw_background(canvas, 0.03 * self.power.value);
@@ -1260,17 +1287,12 @@ impl Panel {
         // Header: name, readings and power.
         let name = self.field("nome").as_str().unwrap_or("Ar-condicionado");
         canvas.text(&fonts.fit(name, Style::Semibold, 15.0, 260.0), Style::Semibold, 15.0, 18.0, 30.0, p.text, Align::Left);
-        let mut chip_x = 18.0;
-        let mut chips = vec![("thermometer", shown(self.field("ambiente"), "°")), ("droplet", shown(self.field("umidade"), "%"))];
-        if self.field("externa").is_number() {
-            chips.push(("sun", shown(self.field("externa"), "°")));
-        }
-        for (icon, value) in chips {
-            let width = 30.0 + fonts.measure(&value, Style::Semibold, 12.5) + 10.0;
-            canvas.card(chip_x, 40.0, width, 24.0, 12.0, p.card, p.line);
-            canvas.icon(icon, chip_x + 15.0, 52.0, 13.0, p.muted);
-            canvas.text(&value, Style::Semibold, 12.5, chip_x + 26.0, 56.5, p.text, Align::Left);
-            chip_x += width + 6.0;
+        for (icon, value, rect, clickable) in self.header_chips() {
+            let (x, y, width, height) = rect;
+            let fill = if clickable && self.hovered(Hit::OpenEnergy) { p.card_hover } else { p.card };
+            canvas.card(x, y, width, height, 12.0, fill, p.line);
+            canvas.icon(icon, x + 13.5, y + height / 2.0, 13.0, if clickable { self.tint() } else { p.muted });
+            canvas.text(&value, Style::Semibold, 12.5, x + 23.5, y + 16.5, p.text, Align::Left);
         }
         self.draw_power(canvas);
         self.draw_hero(canvas, true);
