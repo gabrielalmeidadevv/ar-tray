@@ -469,6 +469,8 @@ pub struct Panel {
     tariff: f64,
     /// This month's kWh and the day counting started, when known.
     month: Option<(f64, String)>,
+    /// Recent daily kWh history as (label, kwh), newest first.
+    days: Vec<(String, f64)>,
     /// The month's kWh being typed, while editing.
     editing: Option<String>,
     drag: Option<i64>,
@@ -504,6 +506,7 @@ impl Panel {
             network: false,
             tariff: 0.9,
             month: None,
+            days: Vec::new(),
             editing: None,
             drag: None,
             power: Ease { value: 0.0, target: 0.0 },
@@ -623,10 +626,11 @@ impl Panel {
         self.account_screen().unwrap_or(page)
     }
 
-    pub fn set_energy(&mut self, tariff: f64, month: Option<(f64, String)>) {
-        if tariff != self.tariff || month != self.month {
+    pub fn set_energy(&mut self, tariff: f64, month: Option<(f64, String)>, days: Vec<(String, f64)>) {
+        if tariff != self.tariff || month != self.month || days != self.days {
             self.tariff = tariff;
             self.month = month;
+            self.days = days;
             self.dirty = true;
         }
     }
@@ -1701,9 +1705,40 @@ impl Panel {
         }
         canvas.text(&money(self.tariff), Style::Semibold, 13.5, (TARIFF_DOWN.0 + TARIFF_UP.0) / 2.0, cy + 5.0, p.text, Align::Center);
 
-        canvas.text("Reais estimados: energia do mês vezes o preço do kWh.", Style::Regular, 11.5, 18.0, 384.0, p.faint, Align::Left);
-        canvas.text("A SmartThings não informa o mês, então o app conta as leituras.", Style::Regular, 11.5, 18.0, 400.0, p.faint, Align::Left);
-        canvas.text("Toque em Este mês para acertar pelo app SmartThings.", Style::Regular, 11.5, 18.0, 416.0, p.faint, Align::Left);
+        // Recent daily cost history, newest first.
+        let (hx, hy, hw) = (14.0, 376.0, 344.0);
+        let row_h = 32.0;
+        let visible_days: Vec<&(String, f64)> = self.days.iter().take(5).collect();
+        let card_h = if visible_days.is_empty() { 76.0 } else { 38.0 + visible_days.len() as f32 * row_h + 6.0 };
+        canvas.card(hx, hy, hw, card_h, 16.0, p.card, p.line);
+        canvas.icon("clock", hx + 20.0, hy + 20.0, 15.0, p.muted);
+        canvas.text("Últimos dias", Style::Medium, 13.0, hx + 34.0, hy + 24.5, p.muted, Align::Left);
+        if visible_days.is_empty() {
+            canvas.text("O histórico aparece conforme o app lê o ar.", Style::Regular, 12.0, hx + 16.0, hy + 54.0, p.faint, Align::Left);
+        } else {
+            let peak = visible_days.iter().map(|(_, kwh)| *kwh).fold(0.0_f64, f64::max).max(0.1);
+            let accent = self.tint();
+            for (index, (label, kwh)) in visible_days.iter().enumerate() {
+                let ry = hy + 38.0 + index as f32 * row_h;
+                if index > 0 {
+                    canvas.fill(&rounded(hx + 14.0, ry, hw - 28.0, 1.0, 0.5), &solid(p.line));
+                }
+                let mid = ry + row_h / 2.0;
+                canvas.text(label, Style::Regular, 12.5, hx + 16.0, mid + 4.5, p.text, Align::Left);
+                let (bar_x, bar_w) = (hx + 72.0, 102.0);
+                canvas.fill(&rounded(bar_x, mid - 2.5, bar_w, 5.0, 2.5), &solid(p.track));
+                let fill = (bar_w * (*kwh / peak).clamp(0.0, 1.0) as f32).max(if *kwh > 0.0 { 4.0 } else { 0.0 });
+                if fill > 0.5 {
+                    canvas.fill(&rounded(bar_x, mid - 2.5, fill, 5.0, 2.5), &solid(accent));
+                }
+                canvas.text(&format!("{} kWh", decimal(*kwh, 1)), Style::Regular, 11.5, hx + 250.0, mid + 4.0, p.muted, Align::Right);
+                canvas.text(&money(*kwh * self.tariff), Style::Semibold, 12.5, hx + hw - 16.0, mid + 4.5, p.text, Align::Right);
+            }
+        }
+
+        let note_y = (hy + card_h + 18.0).min(596.0);
+        canvas.text("Estimativa em reais: kWh medidos vezes o preço do kWh.", Style::Regular, 11.0, 18.0, note_y, p.faint, Align::Left);
+        canvas.text("Toque em Este mês para acertar pelo app SmartThings.", Style::Regular, 11.0, 18.0, note_y + 15.0, p.faint, Align::Left);
     }
 
     /// Rede: the network-first switch, a search button and the air conditioners found, the chosen one
@@ -1996,7 +2031,7 @@ mod tests {
     fn the_energy_page_sets_the_kwh_price() {
         let mut panel = Panel::new();
         panel.set_view(demo_view());
-        panel.set_energy(0.9, Some((12.5, "11/10".into())));
+        panel.set_energy(0.9, Some((12.5, "11/10".into())), vec![("Hoje".into(), 4.2), ("Ontem".into(), 8.3)]);
         click(&mut panel, SETTINGS_BUTTON.0, SETTINGS_BUTTON.1);
         let (x, y) = center(settings_row(4));
         assert!(click(&mut panel, x, y).is_empty());
@@ -2130,14 +2165,24 @@ mod tests {
         });
         for light in [false, true] {
             render("consumo", &demo_view(), light, 1.0, &|panel| {
-                panel.set_energy(0.92, Some((12.5, "11/10".into())));
+                panel.set_energy(
+                    1.10,
+                    Some((234.8, "01/12".into())),
+                    vec![
+                        ("Hoje".into(), 4.6),
+                        ("Ontem".into(), 11.2),
+                        ("28/12".into(), 9.4),
+                        ("27/12".into(), 6.8),
+                        ("26/12".into(), 8.1),
+                    ],
+                );
                 click(panel, SETTINGS_BUTTON.0, SETTINGS_BUTTON.1);
                 let (x, y) = center(settings_row(4));
                 click(panel, x, y);
             });
         }
         render("consumo-editando", &demo_view(), false, 1.0, &|panel| {
-            panel.set_energy(0.9, Some((0.0, "11/10".into())));
+            panel.set_energy(0.9, Some((0.0, "11/10".into())), Vec::new());
             click(panel, SETTINGS_BUTTON.0, SETTINGS_BUTTON.1);
             let (x, y) = center(settings_row(4));
             click(panel, x, y);

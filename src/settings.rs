@@ -94,28 +94,120 @@ pub fn set_tariff(file: &Path, price: f64) {
     }
 }
 
-/// Energy used this month and the day counting started, as "dd/mm".
+/// One day's recorded energy use, for the Consumo history list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DayUse {
+    pub label: String,
+    pub kwh: f64,
+}
+
+/// Energy used this month, the day counting started ("dd/mm"), and recent daily use.
+#[derive(Clone, Debug, PartialEq)]
 pub struct MonthUse {
     pub kwh: f64,
     pub since: String,
+    pub days: Vec<DayUse>,
+}
+
+fn days_in_month(year: u16, month: u16) -> u16 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 { 29 } else { 28 },
+        _ => 30,
+    }
+}
+
+fn previous_day((year, month, day): (u16, u16, u16)) -> (u16, u16, u16) {
+    if day > 1 {
+        (year, month, day - 1)
+    } else if month > 1 {
+        (year, month - 1, days_in_month(year, month - 1))
+    } else {
+        (year - 1, 12, 31)
+    }
+}
+
+fn day_key((year, month, day): (u16, u16, u16)) -> String {
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn recent_days(record: &Value, today: (u16, u16, u16)) -> Vec<DayUse> {
+    let Some(map) = record["dias"].as_object() else { return Vec::new() };
+    let today_k = day_key(today);
+    let yesterday_k = day_key(previous_day(today));
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort_unstable();
+    keys.into_iter()
+        .rev()
+        .take(5)
+        .filter_map(|key| {
+            let entry = &map[key];
+            let start = entry["inicio"].as_f64()?;
+            let end = entry["fim"].as_f64()?;
+            let label = if *key == today_k {
+                "Hoje".to_owned()
+            } else if *key == yesterday_k {
+                "Ontem".to_owned()
+            } else {
+                let mut parts = key.split('-');
+                let _y = parts.next()?;
+                let m = parts.next()?;
+                let d = parts.next()?;
+                format!("{d}/{m}")
+            };
+            Some(DayUse { label, kwh: ((end - start).max(0.0) * 10.0).round() / 10.0 })
+        })
+        .collect()
 }
 
 /// SmartThings only reports the unit's lifetime energy, so the reading at the start of each month
-/// is kept to tell this month's use.
+/// and each day is kept to show this month's use and recent daily cost history.
 ///
-/// The last reading is kept too: a new month starts from where the previous one ended, so use
-/// while the app was closed at the turn of the month still counts. Without a reading from the
-/// previous month, counting starts at the first reading seen.
+/// The last reading is kept too: a new month or day starts from where the previous one ended, so
+/// use while the app was closed at the turn of the day/month still counts.
 pub fn track_month(file: &Path, device: &str, total_kwh: f64, today: (u16, u16, u16)) -> MonthUse {
     let (year, month, day) = today;
     let key = format!("{year:04}-{month:02}");
     let previous = if month == 1 { format!("{:04}-12", year - 1) } else { format!("{year:04}-{:02}", month - 1) };
+    let today_k = day_key(today);
+    let yesterday_k = day_key(previous_day(today));
     let mut settings = read(file);
     let record = settings["energia"].clone();
     let same_unit = record["aparelho"] == device;
     let mut changed = false;
+
+    let mut dias = if same_unit {
+        record["dias"].as_object().cloned().unwrap_or_default()
+    } else {
+        serde_json::Map::new()
+    };
+    let mut meses = if same_unit {
+        record["meses"].as_object().cloned().unwrap_or_default()
+    } else {
+        serde_json::Map::new()
+    };
+
     let current = record["mes"] == key.as_str() && same_unit && record["inicioKwh"].as_f64().is_some_and(|start| start <= total_kwh);
     if !current {
+        // Archive the finished month before rolling over.
+        if same_unit
+            && let (Some(prev_mes), Some(prev_start), Some(prev_end)) = (
+                record["mes"].as_str(),
+                record["inicioKwh"].as_f64(),
+                record["ultimaKwh"].as_f64(),
+            )
+            && prev_mes != key
+            && prev_end >= prev_start
+        {
+            let used = ((prev_end - prev_start) * 10.0).round() / 10.0;
+            meses.insert(prev_mes.to_owned(), json!(used));
+            while meses.len() > 12 {
+                if let Some(oldest) = meses.keys().min().cloned() {
+                    meses.remove(&oldest);
+                }
+            }
+        }
         let carried = record["ultimaKwh"].as_f64().filter(|last| same_unit && record["ultimaMes"] == previous.as_str() && *last <= total_kwh);
         let (start, since) = match carried {
             Some(last) => (last, format!("01/{month:02}")),
@@ -124,28 +216,78 @@ pub fn track_month(file: &Path, device: &str, total_kwh: f64, today: (u16, u16, 
         settings["energia"] = json!({ "mes": key, "aparelho": device, "inicioKwh": start, "desde": since });
         changed = true;
     }
+
+    // Track today's energy window; carry over from yesterday's last reading when available.
+    let day_start = match dias.get(&today_k).and_then(|e| e["inicio"].as_f64()).filter(|start| *start <= total_kwh) {
+        Some(existing) => existing,
+        None => dias
+            .get(&yesterday_k)
+            .and_then(|e| e["fim"].as_f64())
+            .filter(|last| *last <= total_kwh)
+            .unwrap_or(total_kwh),
+    };
+    let day_entry = json!({ "inicio": day_start, "fim": total_kwh });
+    if dias.get(&today_k) != Some(&day_entry) {
+        dias.insert(today_k, day_entry);
+        while dias.len() > 31 {
+            if let Some(oldest) = dias.keys().min().cloned() {
+                dias.remove(&oldest);
+            }
+        }
+        changed = true;
+    }
+
     if settings["energia"]["ultimaKwh"].as_f64() != Some(total_kwh) || settings["energia"]["ultimaMes"] != key.as_str() {
         settings["energia"]["ultimaKwh"] = json!(total_kwh);
         settings["energia"]["ultimaMes"] = json!(key);
         changed = true;
     }
-    if changed && let Err(error) = fs::write(file, settings.to_string()) {
-        eprintln!("não deu para salvar o consumo do mês: {error}");
+    if changed {
+        settings["energia"]["dias"] = Value::Object(dias);
+        if !meses.is_empty() {
+            settings["energia"]["meses"] = Value::Object(meses);
+        }
+        if let Err(error) = fs::write(file, settings.to_string()) {
+            eprintln!("não deu para salvar o consumo do mês: {error}");
+        }
     }
     let record = &settings["energia"];
-    MonthUse { kwh: (total_kwh - record["inicioKwh"].as_f64().unwrap_or(total_kwh)).max(0.0), since: record["desde"].as_str().unwrap_or("").to_owned() }
+    MonthUse {
+        kwh: (total_kwh - record["inicioKwh"].as_f64().unwrap_or(total_kwh)).max(0.0),
+        since: record["desde"].as_str().unwrap_or("").to_owned(),
+        days: recent_days(record, today),
+    }
 }
 
-/// Sets this month from the kWh the SmartThings app shows, so counting goes on from the right start.
+/// Sets this month from the kWh the SmartThings app shows, preserving daily/monthly history.
 pub fn set_month_used(file: &Path, device: &str, total_kwh: f64, used_kwh: f64, today: (u16, u16, u16)) -> MonthUse {
     let (year, month, _) = today;
+    let key = format!("{year:04}-{month:02}");
     let mut settings = read(file);
-    let start = (total_kwh - used_kwh.max(0.0)).max(0.0);
-    settings["energia"] = json!({ "mes": format!("{year:04}-{month:02}"), "aparelho": device, "inicioKwh": start, "desde": format!("01/{month:02}") });
+    let start = ((total_kwh - used_kwh.max(0.0)).max(0.0) * 10.0).round() / 10.0;
+    let same_unit = settings["energia"]["aparelho"] == device;
+    let dias = if same_unit { settings["energia"]["dias"].clone() } else { json!({}) };
+    let meses = if same_unit { settings["energia"]["meses"].clone() } else { Value::Null };
+    settings["energia"] = json!({
+        "mes": key,
+        "aparelho": device,
+        "inicioKwh": start,
+        "desde": format!("01/{month:02}"),
+        "ultimaKwh": total_kwh,
+        "ultimaMes": format!("{year:04}-{month:02}"),
+        "dias": dias,
+    });
+    if meses.is_object() {
+        settings["energia"]["meses"] = meses;
+    }
     if let Err(error) = fs::write(file, settings.to_string()) {
         eprintln!("não deu para salvar o consumo do mês: {error}");
     }
-    MonthUse { kwh: total_kwh - start, since: format!("01/{month:02}") }
+    MonthUse {
+        kwh: total_kwh - start,
+        since: format!("01/{month:02}"),
+        days: recent_days(&settings["energia"], today),
+    }
 }
 
 fn shown(value: &Value) -> String {
@@ -202,6 +344,7 @@ mod tests {
         assert_eq!((set.kwh, set.since.as_str()), (12.0, "01/11"));
         let after = track_month(&file, "b", 53.0, (2026, 11, 3));
         assert_eq!((after.kwh, after.since.as_str()), (15.0, "01/11"));
+        assert_eq!(after.days, vec![DayUse { label: "Hoje".into(), kwh: 3.0 }, DayUse { label: "Ontem".into(), kwh: 0.0 }]);
         assert_eq!(tariff(&file), DEFAULT_TARIFF);
         set_tariff(&file, 1.234);
         assert_eq!(tariff(&file), 1.23);

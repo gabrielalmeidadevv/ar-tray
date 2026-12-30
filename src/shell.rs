@@ -305,14 +305,15 @@ impl App {
     /// This month's use comes from the lifetime counter, so each reading updates the month record.
     fn update_energy(&mut self) {
         let device = &self.view["device"];
-        let month = match (device["id"].as_str(), device["energia"].as_f64()) {
+        let (month, days) = match (device["id"].as_str(), device["energia"].as_f64()) {
             (Some(id), Some(total)) if !self.demo => {
                 let used = settings::track_month(&self.settings_file, id, total, platform::today());
-                Some((used.kwh, used.since))
+                let days = used.days.into_iter().map(|day| (day.label, day.kwh)).collect();
+                (Some((used.kwh, used.since)), days)
             }
-            _ => None,
+            _ => (None, Vec::new()),
         };
-        self.ui.set_energy(settings::tariff(&self.settings_file), month);
+        self.ui.set_energy(settings::tariff(&self.settings_file), month, days);
     }
 
     fn invalidate(&self) {

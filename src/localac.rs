@@ -67,8 +67,9 @@ const RESOURCES: [&str; 10] = [
     "/filter/airdustfilter/vs/0",
     "/option/autoclean/vs/0",
 ];
-/// Only for the unit's serial number, which does not change, so it is read once.
-const IDENTITY: &str = "/information/vs/0";
+/// Only for the unit's OCF device UUID (`di`), which matches the SmartThings device id and never
+/// changes, so it is read once.
+const IDENTITY: &str = "/oic/d";
 
 /// Reads the unit and builds the same device shape the cloud path returns.
 #[cfg(test)]
@@ -154,11 +155,11 @@ pub fn read_until(link: &mut Link, with_identity: bool, stop: &dyn Fn() -> bool)
         ("extras", supported(&EXTRAS, &convenient)),
     ];
     let mut device: Device = fields.into_iter().map(|(key, value)| (key.to_owned(), value)).collect();
-    // A stable identity straight from the unit, so the panel and the monthly energy work without the
-    // cloud. The caller replaces these with the SmartThings label when an account is connected.
-    let information = rep("/information/vs/0");
-    if let Some(serial) = text(&information, "x.com.samsung.da.serialNum").filter(|serial| !serial.is_empty()) {
-        device.insert("id".into(), json!(serial));
+    // A stable identity straight from the unit (`/oic/d` `di` matches SmartThings `deviceId`), so
+    // the panel and monthly energy keep the same unit across cloud sign-in/sign-out.
+    let identity = rep("/oic/d");
+    if let Some(di) = text(&identity, "di").filter(|di| !di.is_empty()) {
+        device.insert("id".into(), json!(di));
     }
     device.insert("nome".into(), json!("Ar-condicionado"));
     Ok(Some(device))
